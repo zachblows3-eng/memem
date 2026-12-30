@@ -37,9 +37,9 @@ if errorlevel 1 ( echo [!] rc failed. & pause & exit /b 1 )
 
 echo [+] compiling r6_kit.exe...
 cl /nologo /O2 /EHsc /std:c++17 /MT /DUNICODE /D_UNICODE ^
-   client\app.cpp client\mem.cpp ^
+   client\app.cpp client\mem.cpp client\ui.cpp ^
    /Fe:bin\r6_kit.exe /Fo:bin\\ ^
-   /link user32.lib gdi32.lib d2d1.lib dwrite.lib psapi.lib ^
+   /link user32.lib gdi32.lib d2d1.lib dwrite.lib psapi.lib comctl32.lib ^
    bin\r6_kit.res /SUBSYSTEM:WINDOWS
 if errorlevel 1 ( echo [!] build failed. & pause & exit /b 1 )
 
