@@ -156,7 +156,8 @@ static void copy_offsets_ini(const std::wstring& dll_path) {
     CopyFileW(src.c_str(), dst.c_str(), FALSE);
 }
 
-static bool inject(HANDLE p, const std::wstring& dll) {
+// classic CreateRemoteThread — fails against BE's thread-create callback, kept as last resort
+static bool inject_crt(HANDLE p, const std::wstring& dll) {
     size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
     LPVOID remote = VirtualAllocEx(p, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) return false;
@@ -172,6 +173,107 @@ static bool inject(HANDLE p, const std::wstring& dll) {
     CloseHandle(t);
     VirtualFreeEx(p, remote, 0, MEM_RELEASE);
     return ret != 0;
+}
+
+// thread-hijack injection: no new thread, so PsSetCreateThreadNotifyRoutine never fires.
+// hijacks an existing R6 thread, patches RIP to shellcode that calls LoadLibraryW
+// then jmps back to the saved RIP. thread resumes its original work transparently.
+static bool try_hijack_one(DWORD tid, HANDLE hproc, LPVOID remote_path, LPVOID ll) {
+    HANDLE th = OpenThread(
+        THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+        FALSE, tid);
+    if (!th) return false;
+
+    if (SuspendThread(th) == (DWORD)-1) { CloseHandle(th); return false; }
+
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(th, &ctx) || ctx.Rip == 0) {
+        ResumeThread(th); CloseHandle(th); return false;
+    }
+
+    // shellcode: save minimal regs, 32-byte shadow, call LoadLibraryW(path), restore, jmp orig_rip
+    uint8_t sc[80]; size_t i = 0;
+    sc[i++] = 0x50;                                         // push rax
+    sc[i++] = 0x51;                                         // push rcx
+    sc[i++] = 0x52;                                         // push rdx
+    sc[i++] = 0x41; sc[i++] = 0x50;                         // push r8
+    sc[i++] = 0x41; sc[i++] = 0x51;                         // push r9
+    sc[i++] = 0x41; sc[i++] = 0x52;                         // push r10
+    sc[i++] = 0x41; sc[i++] = 0x53;                         // push r11
+    sc[i++] = 0x48; sc[i++] = 0x83; sc[i++] = 0xEC; sc[i++] = 0x28; // sub rsp,0x28
+    sc[i++] = 0x48; sc[i++] = 0xB9;                                 // mov rcx, imm64
+    memcpy(sc + i, &remote_path, 8); i += 8;
+    sc[i++] = 0x48; sc[i++] = 0xB8;                                 // mov rax, imm64
+    memcpy(sc + i, &ll, 8); i += 8;
+    sc[i++] = 0xFF; sc[i++] = 0xD0;                                 // call rax
+    sc[i++] = 0x48; sc[i++] = 0x83; sc[i++] = 0xC4; sc[i++] = 0x28; // add rsp,0x28
+    sc[i++] = 0x41; sc[i++] = 0x5B;                                 // pop r11
+    sc[i++] = 0x41; sc[i++] = 0x5A;                                 // pop r10
+    sc[i++] = 0x41; sc[i++] = 0x59;                                 // pop r9
+    sc[i++] = 0x41; sc[i++] = 0x58;                                 // pop r8
+    sc[i++] = 0x5A;                                                 // pop rdx
+    sc[i++] = 0x59;                                                 // pop rcx
+    sc[i++] = 0x58;                                                 // pop rax
+    sc[i++] = 0x48; sc[i++] = 0xB8;                                 // mov rax, orig_rip
+    uint64_t orig_rip = ctx.Rip;
+    memcpy(sc + i, &orig_rip, 8); i += 8;
+    sc[i++] = 0xFF; sc[i++] = 0xE0;                                 // jmp rax
+
+    LPVOID remote_sc = VirtualAllocEx(hproc, nullptr, i,
+        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!remote_sc) { ResumeThread(th); CloseHandle(th); return false; }
+    if (!WriteProcessMemory(hproc, remote_sc, sc, i, nullptr)) {
+        VirtualFreeEx(hproc, remote_sc, 0, MEM_RELEASE);
+        ResumeThread(th); CloseHandle(th); return false;
+    }
+
+    ctx.Rip = (DWORD64)remote_sc;
+    if (!SetThreadContext(th, &ctx)) {
+        VirtualFreeEx(hproc, remote_sc, 0, MEM_RELEASE);
+        ResumeThread(th); CloseHandle(th); return false;
+    }
+    ResumeThread(th);
+    CloseHandle(th);
+    // leak remote_sc (~80 bytes) — thread may still be executing it; safe
+    return true;
+}
+
+static bool inject_hijack(HANDLE hproc, DWORD pid, const std::wstring& dll) {
+    size_t path_bytes = (dll.size() + 1) * sizeof(wchar_t);
+    LPVOID remote_path = VirtualAllocEx(hproc, nullptr, path_bytes,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_path) return false;
+    if (!WriteProcessMemory(hproc, remote_path, dll.c_str(), path_bytes, nullptr)) {
+        VirtualFreeEx(hproc, remote_path, 0, MEM_RELEASE); return false;
+    }
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    LPVOID ll = GetProcAddress(k, "LoadLibraryW");
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        VirtualFreeEx(hproc, remote_path, 0, MEM_RELEASE); return false;
+    }
+    THREADENTRY32 te{ sizeof(te) };
+    std::vector<DWORD> tids;
+    if (Thread32First(snap, &te)) do {
+        if (te.th32OwnerProcessID == pid) tids.push_back(te.th32ThreadID);
+    } while (Thread32Next(snap, &te));
+    CloseHandle(snap);
+
+    // skip index 0 (likely the main/UI thread), try others first; fall back to all
+    for (size_t idx = 1; idx < tids.size(); idx++)
+        if (try_hijack_one(tids[idx], hproc, remote_path, ll)) return true;
+    for (size_t idx = 0; idx < tids.size(); idx++)
+        if (try_hijack_one(tids[idx], hproc, remote_path, ll)) return true;
+
+    VirtualFreeEx(hproc, remote_path, 0, MEM_RELEASE);
+    return false;
+}
+
+static bool inject(HANDLE p, DWORD pid, const std::wstring& dll) {
+    if (inject_hijack(p, pid, dll)) return true;
+    return inject_crt(p, dll);
 }
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
@@ -209,13 +311,15 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     }
     copy_offsets_ini(dll);
 
-    bool ok = inject(h, dll);
+    bool ok = inject(h, pid, dll);
     CloseHandle(h);
 
     if (!ok) {
         MessageBoxA(nullptr,
-            "handle acquired, but CreateRemoteThread/LoadLibraryW was blocked.\n"
-            "BE's second-stage callback caught the thread creation.",
+            "both injection paths failed:\n"
+            "  - thread hijack couldn't suspend any R6 thread\n"
+            "  - CreateRemoteThread was blocked\n\n"
+            "BE's current config is tight. driver build is the next step.",
             "r6_kit", MB_ICONERROR);
         return 1;
     }
