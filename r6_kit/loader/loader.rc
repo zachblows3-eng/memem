@@ -1,5 +1,7 @@
 #include <winver.h>
 
+1 24 "loader.manifest"
+
 101 RCDATA "..\\bin\\r6_kit.dll"
 
 1 VERSIONINFO
