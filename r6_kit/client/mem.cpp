@@ -7,27 +7,40 @@ namespace mem {
 HANDLE g_proc = nullptr;
 uint64_t g_base = 0;
 
-static DWORD find_pid(const wchar_t* exe) {
+static const wchar_t* k_names[] = {
+    L"RainbowSix.exe",
+    L"RainbowSix_Vulkan.exe",
+    L"RainbowSix_BE.exe",
+    L"RainbowSix_DX11.exe",
+};
+
+static DWORD find_r6_pid() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe{ sizeof(pe) };
     DWORD pid = 0;
     if (Process32FirstW(snap, &pe)) do {
-        if (!_wcsicmp(pe.szExeFile, exe)) { pid = pe.th32ProcessID; break; }
+        for (auto n : k_names) {
+            if (!_wcsicmp(pe.szExeFile, n)) { pid = pe.th32ProcessID; goto done; }
+        }
     } while (Process32NextW(snap, &pe));
+done:
     CloseHandle(snap);
     return pid;
 }
 
-bool attach(const wchar_t* exe) {
-    DWORD pid = find_pid(exe);
-    if (!pid) return false;
+AttachResult attach_any() {
+    DWORD pid = find_r6_pid();
+    if (!pid) return AttachResult::NotFound;
     g_proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!g_proc) return false;
-    HMODULE mods[256]; DWORD need;
-    if (EnumProcessModules(g_proc, mods, sizeof(mods), &need)) {
-        g_base = (uint64_t)mods[0];
+    if (!g_proc) return AttachResult::AccessDenied;
+    HMODULE mods[256]; DWORD need = 0;
+    if (!EnumProcessModules(g_proc, mods, sizeof(mods), &need) || need == 0) {
+        CloseHandle(g_proc); g_proc = nullptr;
+        return AttachResult::ModuleFail;
     }
-    return g_base != 0;
+    g_base = (uint64_t)mods[0];
+    return g_base ? AttachResult::Ok : AttachResult::ModuleFail;
 }
 
 void detach() {

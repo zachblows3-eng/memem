@@ -2,6 +2,7 @@
 // r6_kit v1.0 — single-exe aim + ESP, usermode
 #include "mem.h"
 #include <windows.h>
+#include <shellapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <atomic>
@@ -9,6 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <string>
+
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -168,9 +172,62 @@ LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+static bool is_admin() {
+    BOOL is = FALSE;
+    PSID grp = nullptr;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &grp)) {
+        CheckTokenMembership(nullptr, grp, &is);
+        FreeSid(grp);
+    }
+    return is == TRUE;
+}
+
+static void relaunch_elevated() {
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    SHELLEXECUTEINFOW se{ sizeof(se) };
+    se.lpVerb = L"runas";
+    se.lpFile = path;
+    se.nShow  = SW_NORMAL;
+    se.fMask  = SEE_MASK_NOCLOSEPROCESS;
+    ShellExecuteExW(&se);
+}
+
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int) {
-    if (!mem::attach(L"RainbowSix.exe")) {
-        MessageBoxA(nullptr, "R6 not running. launch Siege, then start r6_kit.",
+    AttachResult ar = AttachResult::NotFound;
+    HWND found_dlg = nullptr;
+    for (int tries = 0; tries < 60; tries++) {
+        ar = mem::attach_any();
+        if (ar == AttachResult::Ok) break;
+        if (ar == AttachResult::AccessDenied) break;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+
+    if (ar == AttachResult::AccessDenied) {
+        if (!is_admin()) {
+            int r = MessageBoxA(nullptr,
+                "r6_kit needs admin to read R6's memory.\n\n"
+                "click OK to relaunch as administrator.",
+                "r6_kit", MB_OKCANCEL | MB_ICONWARNING);
+            if (r == IDOK) { relaunch_elevated(); return 0; }
+            return 1;
+        }
+        MessageBoxA(nullptr,
+            "found R6 but can't open it. close any other cheat/overlay and retry.",
+            "r6_kit", MB_ICONERROR);
+        return 1;
+    }
+    if (ar == AttachResult::ModuleFail) {
+        MessageBoxA(nullptr,
+            "attached but can't read R6's main module. try running as administrator.",
+            "r6_kit", MB_ICONERROR);
+        return 1;
+    }
+    if (ar != AttachResult::Ok) {
+        MessageBoxA(nullptr,
+            "R6 not detected after 60s. make sure Siege is launched to the main menu.",
             "r6_kit", MB_ICONERROR);
         return 1;
     }

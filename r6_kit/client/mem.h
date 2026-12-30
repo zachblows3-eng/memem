@@ -12,11 +12,18 @@ struct Player {
     Vec3 head, neck, chest, pelvis, lfoot, rfoot;
 };
 
+enum class AttachResult {
+    Ok,
+    NotFound,
+    AccessDenied,
+    ModuleFail,
+};
+
 namespace mem {
     extern HANDLE g_proc;
     extern uint64_t g_base;
 
-    bool attach(const wchar_t* exe);
+    AttachResult attach_any();
     void detach();
 
     bool read_raw(uint64_t addr, void* out, size_t size);
