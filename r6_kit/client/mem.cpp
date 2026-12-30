@@ -49,70 +49,89 @@ void detach() {
 }
 
 bool read_raw(uint64_t addr, void* out, size_t size) {
+    if (!g_proc || !addr) return false;
     SIZE_T r;
     return ReadProcessMemory(g_proc, (LPCVOID)addr, out, size, &r) && r == size;
 }
 
-uint64_t local_player() {
-    uint64_t gm = read<uint64_t>(g_base + off::GAME_MANAGER);
-    return read<uint64_t>(gm + off::LOCAL_PLAYER);
+uint64_t game_manager() {
+    return read<uint64_t>(g_base + off::GAME_MANAGER);
+}
+
+uint64_t camera_addr() {
+    uint64_t gr = read<uint64_t>(g_base + off::GAME_RENDERER);
+    if (!gr) return 0;
+    uint64_t d = read<uint64_t>(gr + off::RENDERER_DEREF);
+    if (!d) return 0;
+    uint64_t el = read<uint64_t>(d + off::DEREF_ENGINELINK);
+    if (!el) return 0;
+    uint64_t eng = read<uint64_t>(el + off::ENGINELINK_ENGINE);
+    if (!eng) return 0;
+    return read<uint64_t>(eng + off::ENGINE_CAMERA);
+}
+
+bool read_camera(Camera& c) {
+    uint64_t cam = camera_addr();
+    if (!cam) return false;
+    c.right   = read<Vec3>(cam + off::CAM_RIGHT);
+    c.up      = read<Vec3>(cam + off::CAM_UP);
+    c.forward = read<Vec3>(cam + off::CAM_FORWARD);
+    c.pos     = read<Vec3>(cam + off::CAM_POS);
+    c.fovx    = read<float>(cam + off::CAM_FOVX);
+    c.fovy    = read<float>(cam + off::CAM_FOVY);
+    return true;
 }
 
 int local_team() {
-    return read<int>(local_player() + off::TEAM_ID);
-}
-
-Mat4 view_matrix() {
-    uint64_t cm = read<uint64_t>(g_base + off::CAMERA_MGR);
-    return read<Mat4>(cm + off::VIEW_MATRIX);
-}
-
-Vec3 read_bone(uint64_t pawn, int idx) {
-    uint64_t arr = read<uint64_t>(pawn + off::BONE_ARRAY);
-    return read<Vec3>(arr + idx * off::BONE_STRIDE + off::POSITION);
+    uint64_t gm = game_manager();
+    if (!gm) return -1;
+    uint64_t list = read<uint64_t>(gm + off::ENTITY_LIST);
+    if (!list) return -1;
+    uint64_t ent = read<uint64_t>(list);
+    if (!ent) return -1;
+    uint64_t pi = read<uint64_t>(ent + off::ENT_PLAYERINFO);
+    if (!pi) return -1;
+    return read<int>(pi + off::PLAYER_TEAMID);
 }
 
 std::vector<Player> players() {
     std::vector<Player> out;
-    uint64_t gm = read<uint64_t>(g_base + off::GAME_MANAGER);
+    uint64_t gm = game_manager();
     if (!gm) return out;
     uint64_t list = read<uint64_t>(gm + off::ENTITY_LIST);
-    int count = read<int>(gm + off::ENTITY_COUNT);
-    if (count <= 0 || count > 64) return out;
+    if (!list) return out;
+
     int lt = local_team();
 
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < off::ENTITY_LIST_MAX; i++) {
         uint64_t ent = read<uint64_t>(list + i * 8);
         if (!ent) continue;
-        uint64_t pawn = read<uint64_t>(ent + off::PAWN);
-        if (!pawn) continue;
-        int team = read<int>(ent + off::TEAM_ID);
-        if (team == lt || team < 0) continue;
-        float hp = read<float>(pawn + off::HEALTH);
-        if (hp <= 0.0f) continue;
+
+        uint64_t pi = read<uint64_t>(ent + off::ENT_PLAYERINFO);
+        if (!pi) continue;
+        int team = read<int>(pi + off::PLAYER_TEAMID);
+        if (team < 0) continue;
+        if (lt >= 0 && team == lt) continue;
+
+        uint64_t info = read<uint64_t>(ent + off::ENT_INFO);
+        if (!info) continue;
+        uint64_t main = read<uint64_t>(info + off::INFO_MAIN);
+        if (!main) continue;
+        uint64_t child = read<uint64_t>(main + off::MAIN_CHILD);
+        if (!child) continue;
+        float hp = read<float>(child + off::CHILD_HEALTH);
+        if (hp <= 0.0f || hp > 500.0f) continue;
+
         Player p{};
-        p.ent = ent; p.pawn = pawn; p.team = team;
-        p.hp = hp;
-        p.hp_max = read<float>(pawn + off::MAX_HEALTH);
-        p.head   = read_bone(pawn, off::BONE_HEAD);
-        p.neck   = read_bone(pawn, off::BONE_NECK);
-        p.chest  = read_bone(pawn, off::BONE_CHEST);
-        p.pelvis = read_bone(pawn, off::BONE_PELVIS);
-        p.lfoot  = read_bone(pawn, off::BONE_LFOOT);
-        p.rfoot  = read_bone(pawn, off::BONE_RFOOT);
+        p.ent  = ent;
+        p.team = team;
+        p.hp   = hp;
+        p.pos  = read<Vec3>(ent + off::ENT_POS);
+        p.neck = read<Vec3>(ent + off::ENT_NECK);
+        p.head = read<Vec3>(ent + off::ENT_HEAD);
         out.push_back(p);
     }
     return out;
-}
-
-bool world_to_screen(const Vec3& pos, const Mat4& v, int sw, int sh, Vec2& out) {
-    float w = v.m[3][0]*pos.x + v.m[3][1]*pos.y + v.m[3][2]*pos.z + v.m[3][3];
-    if (w < 0.01f) return false;
-    float x = v.m[0][0]*pos.x + v.m[0][1]*pos.y + v.m[0][2]*pos.z + v.m[0][3];
-    float y = v.m[1][0]*pos.x + v.m[1][1]*pos.y + v.m[1][2]*pos.z + v.m[1][3];
-    out.x = (sw / 2.0f) * (1.0f + x / w);
-    out.y = (sh / 2.0f) * (1.0f - y / w);
-    return true;
 }
 
 }

@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "cfg.h"
+#include "offsets.h"
 #include <commctrl.h>
 #include <atomic>
 #include <string>
@@ -41,8 +42,8 @@ static HWND mk_slider(HWND p, int id, int x, int y, int w, int h, int lo, int hi
 
 static void set_bone_radios(int bone) {
     CheckRadioButton(g_hwnd, ID_BONE_HEAD, ID_BONE_CHEST,
-        bone == off::BONE_HEAD  ? ID_BONE_HEAD  :
-        bone == off::BONE_NECK  ? ID_BONE_NECK  : ID_BONE_CHEST);
+        bone == BONE_HEAD ? ID_BONE_HEAD :
+        bone == BONE_NECK ? ID_BONE_NECK : ID_BONE_CHEST);
 }
 static void set_key_radios(int key) {
     CheckRadioButton(g_hwnd, ID_KEY_M5, ID_KEY_SHIFT,
@@ -72,9 +73,9 @@ static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_HP:   g_cfg.esp_hp.store(IsDlgButtonChecked(h, ID_HP) != 0); break;
         case ID_TEXT: g_cfg.esp_text.store(IsDlgButtonChecked(h, ID_TEXT) != 0); break;
         case ID_SKEL: g_cfg.esp_skeleton.store(IsDlgButtonChecked(h, ID_SKEL) != 0); break;
-        case ID_BONE_HEAD:  g_cfg.aim_bone.store(off::BONE_HEAD);  set_bone_radios(off::BONE_HEAD);  break;
-        case ID_BONE_NECK:  g_cfg.aim_bone.store(off::BONE_NECK);  set_bone_radios(off::BONE_NECK);  break;
-        case ID_BONE_CHEST: g_cfg.aim_bone.store(off::BONE_CHEST); set_bone_radios(off::BONE_CHEST); break;
+        case ID_BONE_HEAD:  g_cfg.aim_bone.store(BONE_HEAD);  set_bone_radios(BONE_HEAD);  break;
+        case ID_BONE_NECK:  g_cfg.aim_bone.store(BONE_NECK);  set_bone_radios(BONE_NECK);  break;
+        case ID_BONE_CHEST: g_cfg.aim_bone.store(BONE_BODY);  set_bone_radios(BONE_BODY);  break;
         case ID_KEY_M5:    g_cfg.aim_key.store(VK_XBUTTON2); set_key_radios(VK_XBUTTON2); break;
         case ID_KEY_RMB:   g_cfg.aim_key.store(VK_RBUTTON);  set_key_radios(VK_RBUTTON);  break;
         case ID_KEY_SHIFT: g_cfg.aim_key.store(VK_LSHIFT);   set_key_radios(VK_LSHIFT);   break;
@@ -145,8 +146,8 @@ bool create(HINSTANCE hi) {
     mk_label(g_hwnd, L"── aim bone ──", 12, y, 260, 18); y += 22;
     mk_btn(g_hwnd, L"head",   ID_BONE_HEAD,  12,  y, 80, 22, BS_AUTORADIOBUTTON | WS_GROUP);
     mk_btn(g_hwnd, L"neck",   ID_BONE_NECK,  100, y, 80, 22, BS_AUTORADIOBUTTON);
-    mk_btn(g_hwnd, L"chest",  ID_BONE_CHEST, 188, y, 80, 22, BS_AUTORADIOBUTTON);
-    set_bone_radios(off::BONE_HEAD);
+    mk_btn(g_hwnd, L"body",   ID_BONE_CHEST, 188, y, 80, 22, BS_AUTORADIOBUTTON);
+    set_bone_radios(BONE_HEAD);
     y += 30;
 
     mk_label(g_hwnd, L"── aim key ──", 12, y, 260, 18); y += 22;

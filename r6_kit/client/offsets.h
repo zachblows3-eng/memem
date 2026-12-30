@@ -1,32 +1,49 @@
-// Y10S4.3 — Dec 2026. re-derive after every R6 patch.
 #pragma once
 #include <cstdint>
 
 namespace off {
-    constexpr uint64_t GAME_MANAGER = 0x057A1B40;
-    constexpr uint64_t ENTITY_LIST  = 0x000001E8;
-    constexpr uint64_t ENTITY_COUNT = 0x000001F0;
-    constexpr uint64_t LOCAL_PLAYER = 0x00000460;
+    // module-relative
+    inline uint64_t GAME_MANAGER       = 0x04807FC8;
+    inline uint64_t GAME_RENDERER      = 0x047BC660;
 
-    constexpr uint64_t CAMERA_MGR   = 0x057C2890;
-    constexpr uint64_t VIEW_MATRIX  = 0x00000A20;
+    // GameRenderer chain -> Camera
+    inline uint64_t RENDERER_DEREF     = 0x0;
+    inline uint64_t DEREF_ENGINELINK   = 0xD8;
+    inline uint64_t ENGINELINK_ENGINE  = 0x218;
+    inline uint64_t ENGINE_CAMERA      = 0x38;
 
-    constexpr uint64_t PAWN         = 0x00000390;
-    constexpr uint64_t HEALTH       = 0x000006E8;
-    constexpr uint64_t MAX_HEALTH   = 0x000006EC;
-    constexpr uint64_t TEAM_ID      = 0x000005F0;
-    constexpr uint64_t BONE_ARRAY   = 0x00000878;
-    constexpr uint64_t BONE_STRIDE  = 0x20;
-    constexpr uint64_t POSITION     = 0x00000198;
+    // Camera members
+    inline uint64_t CAM_RIGHT          = 0x170;
+    inline uint64_t CAM_UP             = 0x180;
+    inline uint64_t CAM_FORWARD        = 0x190;
+    inline uint64_t CAM_POS            = 0x1A0;
+    inline uint64_t CAM_FOVX           = 0x1B0;
+    inline uint64_t CAM_FOVY           = 0x1C4;
 
-    constexpr int BONE_HEAD   = 8;
-    constexpr int BONE_NECK   = 7;
-    constexpr int BONE_CHEST  = 6;
-    constexpr int BONE_PELVIS = 1;
-    constexpr int BONE_LFOOT  = 20;
-    constexpr int BONE_RFOOT  = 24;
+    // GameManager -> entity list (array of Entity*)
+    inline uint64_t ENTITY_LIST        = 0xD0;
+    inline int      ENTITY_LIST_MAX    = 64;
+
+    // Entity chain
+    inline uint64_t ENT_INFO           = 0x18;
+    inline uint64_t INFO_MAIN          = 0xB8;
+    inline uint64_t MAIN_CHILD         = 0x8;
+    inline uint64_t CHILD_HEALTH       = 0x108;
+
+    inline uint64_t ENT_PLAYERINFO     = 0x2A0;
+    inline uint64_t PLAYER_TEAMID      = 0x140;
+    inline uint64_t PLAYER_NAME        = 0x158;
+
+    // Entity direct members
+    inline uint64_t ENT_POS            = 0x1C0;
+    inline uint64_t ENT_NECK           = 0x160;
+    inline uint64_t ENT_HEAD           = 0x170;
+
+    bool load_ini(const wchar_t* path);
 }
 
-struct Vec3 { float x, y, z; };
+struct Vec3 { float x, y, z;
+    Vec3 operator-(const Vec3& o) const { return { x-o.x, y-o.y, z-o.z }; }
+    float dot(const Vec3& o) const { return x*o.x + y*o.y + z*o.z; }
+};
 struct Vec2 { float x, y; };
-struct Mat4 { float m[4][4]; };

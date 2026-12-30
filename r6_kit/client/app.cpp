@@ -1,8 +1,9 @@
 // language: C++17, file: app.cpp, target: Windows 11 x64, MSVC
-// r6_kit v1.1 — single-exe aim + ESP + control panel
+// r6_kit v1.2 — camera basis world-to-screen
 #include "mem.h"
 #include "cfg.h"
 #include "ui.h"
+#include "offsets.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <d2d1.h>
@@ -25,16 +26,43 @@ Cfg g_cfg;
 
 static int g_sw, g_sh;
 static std::atomic<bool> g_run{ true };
-static Mat4 g_vm_snap{};
+static Camera g_cam_snap{};
 static std::vector<Player> g_players_snap;
 static SRWLOCK g_lock = SRWLOCK_INIT;
 
+// camera basis world-to-screen.
+// delta = world - cam
+// x = delta . right     (screen horizontal)
+// y = delta . up        (screen vertical, flipped)
+// z = delta . forward   (depth, must be > 0)
+// screen = (center) + (half_dim) * (xy / z) / tan(fov/2)
+// R6 stores FOV as half-angle *tangent* OR as radians. try tan first; if numbers
+// look squeezed/stretched, flip to raw.
+static bool w2s(const Vec3& world, const Camera& c, int sw, int sh, Vec2& out) {
+    Vec3 d = world - c.pos;
+    float fx = d.dot(c.forward);
+    if (fx < 0.01f) return false;
+    float rx = d.dot(c.right);
+    float uy = d.dot(c.up);
+
+    // treat FOV members as tan(half-angle); if the game ships radians, swap the
+    // two lines for: float tx = tanf(c.fovx * 0.5f); float ty = tanf(c.fovy * 0.5f);
+    float tx = c.fovx;
+    float ty = c.fovy;
+    if (tx <= 0.0f || ty <= 0.0f) return false;
+
+    out.x = (sw * 0.5f) + (sw * 0.5f) * (rx / fx) / tx;
+    out.y = (sh * 0.5f) - (sh * 0.5f) * (uy / fx) / ty;
+    return true;
+}
+
 static void snapshot_loop() {
     while (g_run.load()) {
-        Mat4 v = mem::view_matrix();
+        Camera c;
+        bool ok = mem::read_camera(c);
         auto ps = mem::players();
         AcquireSRWLockExclusive(&g_lock);
-        g_vm_snap = v;
+        if (ok) g_cam_snap = c;
         g_players_snap = std::move(ps);
         ReleaseSRWLockExclusive(&g_lock);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -43,20 +71,20 @@ static void snapshot_loop() {
 
 static Vec3 pick_bone(const Player& p, int b) {
     switch (b) {
-        case off::BONE_HEAD:  return p.head;
-        case off::BONE_NECK:  return p.neck;
-        case off::BONE_CHEST: return p.chest;
+        case BONE_HEAD: return p.head;
+        case BONE_NECK: return p.neck;
+        case BONE_BODY: return p.pos;
     }
     return p.head;
 }
 
-static int pick_target(const std::vector<Player>& ps, const Mat4& v, int bone, float fov_px) {
+static int pick_target(const std::vector<Player>& ps, const Camera& c, int bone, float fov_px) {
     int best = -1;
     float best_d = fov_px * fov_px;
     float cx = g_sw / 2.0f, cy = g_sh / 2.0f;
     for (size_t i = 0; i < ps.size(); i++) {
         Vec2 sp;
-        if (!mem::world_to_screen(pick_bone(ps[i], bone), v, g_sw, g_sh, sp)) continue;
+        if (!w2s(pick_bone(ps[i], bone), c, g_sw, g_sh, sp)) continue;
         float dx = sp.x - cx, dy = sp.y - cy;
         float d = dx*dx + dy*dy;
         if (d < best_d) { best_d = d; best = (int)i; }
@@ -86,15 +114,15 @@ static void aim_loop() {
             float fov = g_cfg.aim_fov_px.load();
             float sm  = g_cfg.aim_smooth.load();
 
-            std::vector<Player> ps; Mat4 v;
+            std::vector<Player> ps; Camera c;
             AcquireSRWLockShared(&g_lock);
-            ps = g_players_snap; v = g_vm_snap;
+            ps = g_players_snap; c = g_cam_snap;
             ReleaseSRWLockShared(&g_lock);
 
-            int idx = pick_target(ps, v, bone, fov);
+            int idx = pick_target(ps, c, bone, fov);
             if (idx >= 0) {
                 Vec2 sp;
-                if (mem::world_to_screen(pick_bone(ps[idx], bone), v, g_sw, g_sh, sp)) {
+                if (w2s(pick_bone(ps[idx], bone), c, g_sw, g_sh, sp)) {
                     int mx = (int)std::round((sp.x - cx) / sm);
                     int my = (int)std::round((sp.y - cy) / sm);
                     if (mx || my) nudge(mx, my);
@@ -130,7 +158,7 @@ static void init_d2d(HWND hw) {
 }
 
 static void draw_text(float x, float y, const std::wstring& s, ID2D1SolidColorBrush* b) {
-    D2D1_RECT_F r{ x, y, x + 320, y + 20 };
+    D2D1_RECT_F r{ x, y, x + 400, y + 20 };
     rt->DrawTextW(s.c_str(), (UINT32)s.size(), fmt, r, b);
 }
 
@@ -138,10 +166,10 @@ static void line(Vec2 a, Vec2 b, ID2D1SolidColorBrush* br, float w = 1.5f) {
     rt->DrawLine(D2D1::Point2F(a.x, a.y), D2D1::Point2F(b.x, b.y), br, w);
 }
 
-static void draw_player(const Player& p, const Mat4& v) {
+static void draw_player(const Player& p, const Camera& c) {
     Vec2 head, feet;
-    if (!mem::world_to_screen(p.head, v, g_sw, g_sh, head)) return;
-    if (!mem::world_to_screen(p.lfoot, v, g_sw, g_sh, feet)) return;
+    if (!w2s(p.head, c, g_sw, g_sh, head)) return;
+    if (!w2s(p.pos,  c, g_sw, g_sh, feet)) return;
     float ht = feet.y - head.y;
     if (ht < 10) return;
     float w = ht * 0.5f;
@@ -155,7 +183,7 @@ static void draw_player(const Player& p, const Mat4& v) {
         rt->DrawRectangle(box, br_red, 1.2f);
     }
     if (g_cfg.esp_hp.load()) {
-        float pct = p.hp_max > 0 ? p.hp / p.hp_max : 1.0f;
+        float pct = p.hp / 100.0f;
         if (pct < 0) pct = 0; if (pct > 1) pct = 1;
         D2D1_RECT_F bg{ x - 7, y, x - 2, y + total_h };
         D2D1_RECT_F fg{ x - 7, y + total_h * (1 - pct), x - 2, y + total_h };
@@ -168,17 +196,10 @@ static void draw_player(const Player& p, const Mat4& v) {
         draw_text(x + w + 5, y, buf, br_white);
     }
     if (g_cfg.esp_skeleton.load()) {
-        Vec2 neck, chest, pelvis, lf, rf;
-        if (mem::world_to_screen(p.neck,   v, g_sw, g_sh, neck) &&
-            mem::world_to_screen(p.chest,  v, g_sw, g_sh, chest) &&
-            mem::world_to_screen(p.pelvis, v, g_sw, g_sh, pelvis) &&
-            mem::world_to_screen(p.lfoot,  v, g_sw, g_sh, lf) &&
-            mem::world_to_screen(p.rfoot,  v, g_sw, g_sh, rf)) {
+        Vec2 neck, pos;
+        if (w2s(p.neck, c, g_sw, g_sh, neck) && w2s(p.pos, c, g_sw, g_sh, pos)) {
             line(head, neck, br_yellow);
-            line(neck, chest, br_yellow);
-            line(chest, pelvis, br_yellow);
-            line(pelvis, lf, br_yellow);
-            line(pelvis, rf, br_yellow);
+            line(neck, pos, br_yellow);
         }
     }
 }
@@ -215,6 +236,12 @@ static void relaunch_elevated() {
 }
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int) {
+    wchar_t exe_path[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (wchar_t* slash = wcsrchr(exe_path, L'\\')) *(slash + 1) = 0;
+    std::wstring ini = std::wstring(exe_path) + L"offsets.ini";
+    off::load_ini(ini.c_str());
+
     AttachResult ar = AttachResult::NotFound;
     for (int tries = 0; tries < 60; tries++) {
         ar = mem::attach_any();
@@ -261,17 +288,29 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int) {
         if (ins_now && !prev_ins) ui::toggle_visible();
         prev_ins = ins_now;
 
-        std::vector<Player> ps; Mat4 v;
+        std::vector<Player> ps; Camera c;
         AcquireSRWLockShared(&g_lock);
-        ps = g_players_snap; v = g_vm_snap;
+        ps = g_players_snap; c = g_cam_snap;
         ReleaseSRWLockShared(&g_lock);
+
+        uint64_t gm = mem::game_manager();
+        uint64_t camaddr = mem::camera_addr();
 
         rt->BeginDraw();
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
         draw_text(12, 10, L"r6_kit  |  INS menu  |  END quit", br_white);
+
+        wchar_t dbg[256];
+        swprintf_s(dbg, L"base=%016llX  gm=%016llX  cam=%016llX",
+            (unsigned long long)mem::g_base, (unsigned long long)gm, (unsigned long long)camaddr);
+        draw_text(12, 28, dbg, br_yellow);
+        swprintf_s(dbg, L"fovx=%.4f  fovy=%.4f  enemies=%zu  team=%d",
+            c.fovx, c.fovy, ps.size(), mem::local_team());
+        draw_text(12, 44, dbg, br_yellow);
+
         draw_fov_circle();
         if (g_cfg.esp_on.load()) {
-            for (auto& p : ps) draw_player(p, v);
+            for (auto& p : ps) draw_player(p, c);
         }
         rt->EndDraw();
 
